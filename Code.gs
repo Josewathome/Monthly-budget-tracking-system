@@ -4,7 +4,7 @@
  * All data lives in three tabs: Settings, Categories, Transactions.
  */
 
-const TAB = { settings: 'Settings', categories: 'Categories', transactions: 'Transactions', budgets: 'Budgets', monthSettings: 'MonthSettings' };
+const TAB = { settings: 'Settings', categories: 'Categories', transactions: 'Transactions', budgets: 'Budgets', monthSettings: 'MonthSettings', status: 'CategoryStatus', summary: 'Summary' };
 const HEAD = {
   Settings: ['Key', 'Value'],
   Categories: ['Name', 'Group', 'Budget', 'Active'],
@@ -13,12 +13,23 @@ const HEAD = {
   // Scope 'Only' = overrides that single Month (e.g. 0 = budget removed for that month only).
   Budgets: ['Month', 'Category', 'Amount', 'Scope'],
   // Money settings that apply from Month onward (until a later row for the same Key)
-  MonthSettings: ['Month', 'Key', 'Value']
+  MonthSettings: ['Month', 'Key', 'Value'],
+  // Switching a budget on/off. Status 'Yes' (on), 'No' (off) or 'Deleted' applies from Month onward
+  // until a later row for the same category. No row at all = on. Earlier months are never touched.
+  CategoryStatus: ['Month', 'Category', 'Status'],
+  // Read-only month-by-month result, rewritten by the page every time. Owed amounts are negative. Do not edit.
+  Summary: ['Month', 'Status', 'Income', 'Spent', 'Saved (net)', 'Money not in any budget (month end)', 'Shortfall brought in', 'Paid by hand', 'Paid at month end', 'Shortfall carried to next month']
 };
+const STATUSES = ['Yes', 'No', 'Deleted'];
+/** Rent and Income categories can be switched off and on, but never deleted. */
+function isProtected_(name, group) { return group === 'Income' || String(name || '').trim().toLowerCase() === 'rent'; }
+function nextMonth_(ym) { const y = +ym.slice(0, 4), m = +ym.slice(5, 7); return m === 12 ? (y + 1) + '-01' : y + '-' + ('0' + (m + 1)).slice(-2); }
 const MONTH_KEYS = ['ExpectedIncome', 'Model', 'CustomNeeds', 'CustomWants', 'CustomSavings', 'Rollover', 'AutoCover'];
 const MODELS = ['50/30/20', '60/20/20', '70/20/10', '40/30/30', 'Custom'];
 const TYPES = ['Expense', 'Income', 'Save', 'Withdraw', 'Move'];
-const POOL = 'Extra cash'; // reserved name for the unbudgeted-cash pool
+const POOL = 'Extra cash'; // reserved name for the money-not-in-any-budget pool
+const SHORTFALL = 'Shortfall'; // reserved name for the automatic shortfall line
+function isReserved_(name) { const n = String(name || '').trim().toLowerCase(); return n === POOL.toLowerCase() || n === SHORTFALL.toLowerCase(); }
 const GROUPS = ['Core', 'Flexible', 'Savings', 'Income'];
 
 const DEFAULT_SETTINGS = {
@@ -68,6 +79,7 @@ function doGet() {
 /** Run once from the editor (or automatically on first load). Safe to re-run. */
 function setup() {
   const ss = SpreadsheetApp.getActive();
+  const statusIsNew = !ss.getSheetByName(TAB.status);
   Object.keys(HEAD).forEach(name => {
     let sh = ss.getSheetByName(name);
     if (!sh) sh = ss.insertSheet(name);
@@ -79,6 +91,8 @@ function setup() {
   tx.getRange('B:B').setNumberFormat('@'); // keep dates as plain yyyy-mm-dd text
   ss.getSheetByName(TAB.budgets).getRange('A:A').setNumberFormat('@'); // yyyy-mm text
   ss.getSheetByName(TAB.monthSettings).getRange('A:C').setNumberFormat('@');
+  ss.getSheetByName(TAB.status).getRange('A:C').setNumberFormat('@');
+  ss.getSheetByName(TAB.summary).getRange('A:A').setNumberFormat('@');
 
   // add any missing settings (older installs get new keys without losing their values)
   const st = ss.getSheetByName(TAB.settings);
@@ -106,8 +120,71 @@ function setup() {
     cat.getRange(2, 1, DEFAULT_CATEGORIES.length, 4)
       .setValues(DEFAULT_CATEGORIES.map(c => [c[0], c[1], 0, true]));
   }
+  if (statusIsNew) migrateActive_();
   const blank = ss.getSheetByName('Sheet1');
   if (blank && blank.getLastRow() === 0 && ss.getSheets().length > 1) ss.deleteSheet(blank);
+}
+
+/**
+ * One-time move from the old global Active checkbox to per-month status.
+ * Each category that was switched off becomes 'No' from the month after its last transaction,
+ * so past months keep their budgets exactly as they were.
+ */
+function migrateActive_() {
+  const cats = rows_(TAB.categories).filter(r => r[0] !== '');
+  const txs = rows_(TAB.transactions).filter(r => r[0] !== '');
+  const months = txs.map(t => toDateText_(t[1]).slice(0, 7)).filter(m => /^\d{4}-\d{2}$/.test(m)).sort();
+  const first = months[0] || Utilities.formatDate(new Date(), tz_(), 'yyyy-MM');
+  const out = [];
+  cats.forEach(r => {
+    if (!(r[3] === false || r[3] === 'FALSE')) return;
+    const name = String(r[0]);
+    let last = '';
+    txs.forEach(t => {
+      if (String(t[4]) === name || String(t[5]) === name) { const m = toDateText_(t[1]).slice(0, 7); if (m > last) last = m; }
+    });
+    out.push([last ? nextMonth_(last) : first, name, 'No']);
+  });
+  if (out.length) writeStatus_(statusRows_().concat(out));
+}
+
+function statusRows_() {
+  return rows_(TAB.status).filter(r => r[0] !== '' && r[1] !== '')
+    .map(r => [toMonthText_(r[0]), String(r[1]), STATUSES.indexOf(String(r[2])) >= 0 ? String(r[2]) : 'Yes']);
+}
+function writeStatus_(data) {
+  const sh = sheet_(TAB.status);
+  if (sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, 3).clearContent();
+  sh.getRange('A:C').setNumberFormat('@');
+  if (data.length) sh.getRange(2, 1, data.length, 3).setValues(data);
+}
+/** items: [{category, status}] — one row per month+category; applies from `month` onward. */
+function upsertStatus_(month, items) {
+  if (!/^\d{4}-\d{2}$/.test(month || '')) throw new Error('Month must be yyyy-mm');
+  const data = statusRows_();
+  (items || []).forEach(it => {
+    const cat = String(it.category || '').trim();
+    if (!cat) throw new Error('Status needs a category');
+    if (STATUSES.indexOf(it.status) < 0) throw new Error('Bad status: ' + it.status);
+    const i = data.findIndex(r => r[0] === month && r[1] === cat);
+    if (i >= 0) data[i][2] = it.status; else data.push([month, cat, it.status]);
+  });
+  writeStatus_(data);
+}
+
+/**
+ * Month-by-month result for the spreadsheet (read-only tab). The page works it out and sends it here.
+ * The shortfall is never stored as a transaction, so it shows once, in the month it is owed.
+ */
+function writeSummary(rows) {
+  return withLock_(() => {
+    const head = HEAD.Summary, sh = sheet_(TAB.summary);
+    const data = (rows || []).map(r => head.map((_, i) => i < 2 ? String(r[i] == null ? '' : r[i]) : (r[i] === '' || r[i] == null ? '' : num_(r[i]))));
+    if (sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, head.length).clearContent();
+    sh.getRange('A:A').setNumberFormat('@');
+    if (data.length) sh.getRange(2, 1, data.length, head.length).setValues(data);
+    return true;
+  });
 }
 
 function sheet_(name) {
@@ -160,7 +237,9 @@ function getData() {
     .filter(r => r[0] !== '' && r[1] !== '')
     .map(r => ({ month: toMonthText_(r[0]), key: String(r[1]), value: String(r[2]) }));
 
-  return { settings, categories, transactions, budgets, monthSettings };
+  const categoryStatus = statusRows_().map(r => ({ month: r[0], category: r[1], status: r[2] }));
+
+  return { settings, categories, transactions, budgets, monthSettings, categoryStatus };
 }
 
 function withLock_(fn) {
@@ -175,7 +254,7 @@ function prepTx_(t) {
     const name = String(t.newCategory.name || '').trim();
     const group = t.newCategory.group;
     if (!name) throw new Error('Type a name for the new category');
-    if (name.toLowerCase() === POOL.toLowerCase()) throw new Error('"' + POOL + '" is reserved — pick another name');
+    if (isReserved_(name)) throw new Error('"' + name + '" is reserved — pick another name');
     if (['Core', 'Flexible'].indexOf(group) < 0) throw new Error('New category must be Core or Flexible');
     const existing = rows_(TAB.categories).find(r => String(r[0]).toLowerCase() === name.toLowerCase());
     if (existing) t.category = String(existing[0]);
@@ -279,7 +358,7 @@ function editCategory(month, oldName, newName, amount) {
   return withLock_(() => {
     newName = String(newName || '').trim();
     if (!newName) throw new Error('Name cannot be empty');
-    if (newName.toLowerCase() === POOL.toLowerCase()) throw new Error('"' + POOL + '" is reserved — pick another name');
+    if (isReserved_(newName)) throw new Error('"' + newName + '" is reserved — pick another name');
     const cats = rows_(TAB.categories);
     const i = cats.findIndex(r => String(r[0]) === oldName);
     if (i < 0) throw new Error('Category not found: ' + oldName);
@@ -334,22 +413,25 @@ function applyRenames_(renames) {
   }
   const b = rows_(TAB.budgets);
   if (b.length) sheet_(TAB.budgets).getRange(2, 2, b.length, 1).setValues(b.map(r => [renames[r[1]] || r[1]]));
+  const st = rows_(TAB.status);
+  if (st.length) sheet_(TAB.status).getRange(2, 2, st.length, 1).setValues(st.map(r => [renames[r[1]] || r[1]]));
 }
 
 /**
  * list: [{name, oldName, group, budget, active}] — renames are applied to past transactions and budgets.
  * month + changes (optional): budget changes [{category, amount}] effective from that month.
  */
-function saveCategories(list, month, changes) {
+function saveCategories(list, month, changes, statuses) {
   return withLock_(() => {
     const seen = {};
     const clean = list.map(c => {
       const name = String(c.name || '').trim();
       if (!name) throw new Error('Category name cannot be empty');
       if (seen[name.toLowerCase()]) throw new Error('Duplicate category: ' + name);
-      if (name.toLowerCase() === POOL.toLowerCase()) throw new Error('"' + POOL + '" is reserved — pick another name');
+      if (isReserved_(name)) throw new Error('"' + name + '" is reserved — pick another name');
       seen[name.toLowerCase()] = true;
       if (GROUPS.indexOf(c.group) < 0) throw new Error('Bad group for ' + name);
+      if (c.oldName && String(c.oldName).trim().toLowerCase() === 'rent' && name.toLowerCase() !== 'rent') throw new Error('Rent cannot be renamed');
       return { name, oldName: c.oldName, row: [name, c.group, Number(c.budget) || 0, !!c.active] };
     });
 
@@ -361,6 +443,39 @@ function saveCategories(list, month, changes) {
     if (sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, 4).clearContent();
     if (clean.length) sh.getRange(2, 1, clean.length, 4).setValues(clean.map(c => c.row));
     if (month && changes && changes.length) upsertBudgets_(month, changes, 'From');
+    if (month && statuses && statuses.length) upsertStatus_(month, statuses);
+    return getData();
+  });
+}
+
+/**
+ * Delete a budget category. Rent and Income are protected.
+ * Never used in a transaction: removed completely. Used: hidden from `month` onward (status 'Deleted'),
+ * so earlier months and History stay exactly as they were.
+ */
+function deleteCategory(month, name) {
+  return withLock_(() => {
+    if (!/^\d{4}-\d{2}$/.test(month || '')) throw new Error('Month must be yyyy-mm');
+    name = String(name || '');
+    const cats = rows_(TAB.categories);
+    const i = cats.findIndex(r => String(r[0]) === name);
+    if (i < 0) throw new Error('Category not found: ' + name);
+    const group = GROUPS.indexOf(cats[i][1]) >= 0 ? cats[i][1] : 'Flexible';
+    if (isProtected_(name, group)) throw new Error(name + ' can be switched off, but not deleted');
+    const txs = rows_(TAB.transactions).filter(r => r[0] !== '');
+    const used = txs.some(r => String(r[4]) === name || String(r[5]) === name);
+    if (group === 'Savings') {
+      let bal = 0;
+      txs.forEach(r => { if (String(r[4]) === name) bal += (r[2] === 'Save' ? num_(r[3]) : r[2] === 'Withdraw' ? -num_(r[3]) : 0); });
+      if (Math.round(bal * 100) > 0) throw new Error('There is still ' + bal.toLocaleString() + ' in ' + name + '. Withdraw it first.');
+    }
+    if (used) {
+      upsertStatus_(month, [{ category: name, status: 'Deleted' }]);
+    } else {
+      sheet_(TAB.categories).deleteRow(i + 2);
+      writeBudgets_(budgetRows_().filter(r => r[1] !== name));
+      writeStatus_(statusRows_().filter(r => r[1] !== name));
+    }
     return getData();
   });
 }
