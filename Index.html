@@ -513,10 +513,10 @@ td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space:
           <p class="hint" id="incomeHint"></p>
         </div>
         <div>
-          <label for="sRoll">Carry remaining money to next month</label>
-          <select id="sRoll"><option value="Yes">Yes — leftovers and overspending carry over</option><option value="No">No — leftovers and overspending go to extra cash</option></select>
+          <label>Leftover budget money</label>
+          <p class="hint" style="margin-top:2px">At month end, money left in a budget goes to money not in any budget and carries to next month from there. If a month ends negative, next month opens with a Shortfall line.</p>
           <label for="sAuto">When a budget goes over</label>
-          <select id="sAuto"><option value="Yes">Cover it from extra cash automatically</option><option value="No">Leave it negative (I'll move money myself)</option></select>
+          <select id="sAuto"><option value="Yes">Cover it from money not in any budget automatically</option><option value="No">Leave it negative (I'll move money myself)</option></select>
         </div>
       </div>
       <div class="row-actions"><button class="btn primary" id="savePlan">Save plan</button></div>
@@ -538,7 +538,7 @@ td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space:
       </div>
       <label for="sStart">Tracking starts from</label>
       <input id="sStart" type="month" style="max-width:220px">
-      <p class="hint">Budgets, carry-over and extra cash count from this month.</p>
+      <p class="hint">Budgets, carry-over and money not in any budget count from this month.</p>
       <div class="row-actions"><button class="btn primary" id="saveSettings">Save app settings</button></div>
     </div>
     <div class="card">
@@ -572,7 +572,12 @@ td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space:
     </div>
     <div class="card">
       <h2>Categories &amp; monthly budgets</h2>
-      <p class="sub">Budget changes apply from the month at the top onward. <button class="helplink" data-help="months">Which month a change affects</button></p>
+      <p class="sub">Budget changes, and switching a budget on or off, apply from the month at the top onward. A month you switched a budget off stays skipped, even if you switch it on again later. <button class="helplink" data-help="months">Which month a change affects</button></p>
+      <div class="grid2" style="margin:10px 0 4px">
+        <div><label for="cfGroup">Type</label><select id="cfGroup"><option value="">All types</option><option>Core</option><option>Flexible</option><option>Savings</option><option>Income</option></select></div>
+        <div><label for="cfStatus">Status</label><select id="cfStatus"><option value="">Enabled and disabled</option><option value="on">Enabled only</option><option value="off">Disabled only</option></select></div>
+      </div>
+      <p class="hint" id="cfCount"></p>
       <div class="scroll"><table class="cat-edit" id="catTable"></table></div>
       <div class="row-actions">
         <button class="btn" id="addCat">+ Add category</button>
@@ -614,10 +619,10 @@ let txType = 'Expense';
 let editId = null;
 let showUnused = false;
 let lastSaved = null;
-let catDraft = null;
+let catDraft = null, catDraftMonth = null, catFilter = { g: '', s: '' };
 let MEMO = {};
 const charts = {};
-function setData(d) { DATA = d; DATA.budgets = DATA.budgets || []; DATA.monthSettings = DATA.monthSettings || []; MEMO = {}; }
+function setData(d) { DATA = d; DATA.budgets = DATA.budgets || []; DATA.monthSettings = DATA.monthSettings || []; DATA.categoryStatus = DATA.categoryStatus || []; MEMO = {}; }
 
 function ymNow() { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'); }
 function todayStr() { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
@@ -638,6 +643,22 @@ function effBudgetFrom(name, ym) {
   if (best) return best.amount;
   const c = catMap()[name]; return c ? (c.budget || 0) : 0;
 }
+/**
+ * Budget on/off status. Rows are Yes / No / Deleted and apply from their month onward until a later row.
+ * No row = on. A month that was switched off stays off, even if the budget is switched on again later.
+ */
+function catStatus(name, ym) {
+  ym = ym || month; let best = null;
+  (DATA.categoryStatus || []).forEach(r => { if (r.category === name && r.month <= ym && (!best || r.month > best.month)) best = r; });
+  return best ? best.status : 'Yes';
+}
+function isEnabled(name, ym) { return catStatus(name, ym) === 'Yes'; }
+function isDeleted(name, ym) { return catStatus(name, ym) === 'Deleted'; }
+/** Rent and Income can be switched off and on, but never deleted. */
+function isProtected(c) { return c.group === 'Income' || String(c.name || '').trim().toLowerCase() === 'rent'; }
+const POOL_LABEL = 'Money not in any budget';
+const SHORT = 'Shortfall';
+const dn = n => n === POOL ? POOL_LABEL : n;
 /** A money setting as it applies in month `ym`: latest change on/before ym, else the original value. */
 function mset(key, ym) {
   ym = ym || month; let best = null;
@@ -645,7 +666,8 @@ function mset(key, ym) {
   return best ? best.value : DATA.settings[key];
 }
 function msetFrom(key, ym) { ym = ym || month; let best = null; (DATA.monthSettings || []).forEach(r => { if (r.key === key && r.month <= ym && (!best || r.month > best.month)) best = r; }); return best ? best.month : null; }
-function rolloverOn(ym) { return mset('Rollover', ym) !== 'No'; }
+/** Unspent budget money always returns to money not in any budget at month end (no per-budget carry-over any more). */
+function rolloverOn() { return false; }
 function expectedIncome(ym) { return +mset('ExpectedIncome', ym) || 0; }
 function startMonth() {
   if (!('start' in MEMO)) { MEMO.start = null; DATA.transactions.forEach(t => { const m = t.date.slice(0, 7); if (!MEMO.start || m < MEMO.start) MEMO.start = m; }); }
@@ -654,6 +676,7 @@ function startMonth() {
 /** Budget in force for a category in a month: latest change on/before that month, else the category default. */
 function monthOverride(name, ym) { return DATA.budgets.find(b => b.scope === 'Only' && b.category === name && b.month === ym) || null; }
 function effBudget(name, ym) {
+  if (!isEnabled(name, ym)) return 0; // switched off for this month: skipped in every calculation
   const o = monthOverride(name, ym); if (o) return o.amount;
   let best = null;
   DATA.budgets.forEach(b => { if (b.scope !== 'Only' && b.category === name && b.month <= ym && (!best || b.month > best.month)) best = b; });
@@ -665,43 +688,63 @@ const r2 = n => Math.round(n * 100) / 100;
 function autoCoverOn(ym) { return mset('AutoCover', ym) !== 'No'; }
 function carryStart() { const s = String(DATA.settings.StartMonth || '').slice(0, 7); return /^\d{4}-\d{2}$/.test(s) ? s : startMonth(); }
 /**
- * Month-by-month ledger from the start month: every budget envelope plus the extra-cash pool.
- * Extra cash = carried + income − budgets given out − savings deposits + savings withdrawals not tied to a budget
- *              + leftovers moved in − money moved out − overspending it covered (+ month-end leftovers if carry-over is off).
+ * Month-by-month ledger from the start month.
+ * - Unspent budget money returns to "money not in any budget" at month end, and carries from there.
+ * - A negative month end becomes next month's single SHORTFALL line (older amounts first, stacked).
+ * - The shortfall is paid by hand (move money into it) or, once the month has ended, from any positive money left.
+ * - Savings categories are budgets: the savings budget is set aside like any other, and a Save uses it up.
+ * - Money not in any budget = carried + income − budgets given out (savings included) + savings withdrawals not tied to a budget
+ *   + unspent budget money moved in − money moved out − overspending it covered (+ unspent budget money returned at month end).
  */
 function ledger(ym) {
   const key = 'L' + ym; if (MEMO[key]) return MEMO[key];
   const start = carryStart();
-  if (!start || ym < start) return MEMO[key] = calcMonth(ym, {}, 0, true);
-  let cur = start, carry = {}, pool = 0, L = null, guard = 0;
+  if (!start || ym < start) return MEMO[key] = calcMonth(ym, null, true);
+  let cur = start, st = { pool: 0, debt: [] }, L = null, guard = 0;
   while (guard++ < 600) {
-    L = MEMO['L' + cur] || (MEMO['L' + cur] = calcMonth(cur, carry, pool, false));
+    L = MEMO['L' + cur] || (MEMO['L' + cur] = calcMonth(cur, st, false));
     if (cur >= ym) break;
-    carry = L.carryOut; pool = L.pool.end; cur = shiftYm(cur, 1);
+    st = L.next; cur = shiftYm(cur, 1);
   }
   return L;
 }
 function envelopes(ym) { return ledger(ym).env; }
-function calcMonth(ym, carry, poolStart, untracked) {
+function calcMonth(ym, st, untracked) {
   const r = rawMonth(ym);
-  const order = DATA.categories.filter(c => c.group === 'Core' || c.group === 'Flexible').map(c => c.name);
-  const names = [...new Set(order.concat(Object.keys(r.spent), Object.keys(carry), Object.keys(r.covered), Object.keys(r.movedIn), Object.keys(r.movedOut)))]
-    .filter(n => n !== POOL && !['Savings', 'Income'].includes(groupOf(n)));
+  st = st || { pool: 0, debt: [] };
+  const order = DATA.categories.filter(c => c.group === 'Core' || c.group === 'Flexible' || c.group === 'Savings').map(c => c.name);
+  const names = [...new Set(order.concat(Object.keys(r.spent), Object.keys(r.saved), Object.keys(r.covered), Object.keys(r.movedIn), Object.keys(r.movedOut)))]
+    .filter(n => n !== POOL && n !== SHORT && groupOf(n) !== 'Income');
   const env = {};
   let budgets = 0;
   names.forEach(n => {
     const budget = untracked ? 0 : effBudget(n, ym);
     budgets += budget;
-    const c = carry[n] || 0, cov = r.covered[n] || 0, mi = r.movedIn[n] || 0, mo = r.movedOut[n] || 0, spent = r.spent[n] || 0;
-    const available = r2(budget + c + cov + mi - mo);
+    const sav = groupOf(n) === 'Savings';
+    const cov = r.covered[n] || 0, mi = r.movedIn[n] || 0, mo = r.movedOut[n] || 0, spent = sav ? (r.saved[n] || 0) : (r.spent[n] || 0);
+    const available = r2(budget + cov + mi - mo);
     const o = monthOverride(n, ym);
-    env[n] = { budget, carry: c, covered: cov, movedIn: mi, movedOut: mo, autoCover: 0, available, spent,
+    env[n] = { sav, budget, carry: 0, covered: cov, movedIn: mi, movedOut: mo, autoCover: 0, available, spent,
       removed: !!(o && o.amount === 0), remaining: r2(available - spent) };
   });
-  const pool = { start: untracked ? 0 : poolStart, income: r.income, budgets: r2(budgets), saved: r.totSaved, freeWithdraw: r.freeWithdraw,
-    movedIn: r.movedIn[POOL] || 0, movedOut: r.movedOut[POOL] || 0, cover: 0, sweep: 0, untracked };
-  if (untracked) { pool.before = pool.end = 0; return { env, pool, carryOut: {} }; }
-  pool.before = r2(poolStart + r.income - budgets - r.totSaved + r.freeWithdraw + pool.movedIn - pool.movedOut);
+  const ended = ym < ymNow();
+  const toShort = r.shortFrom[POOL] || 0;
+  const pool = { start: untracked ? 0 : st.pool, income: r.income, budgets: r2(budgets), saved: r.totSaved, freeWithdraw: r.freeWithdraw,
+    movedIn: r.movedIn[POOL] || 0, movedOut: r.movedOut[POOL] || 0, toShort: 0, cover: 0, sweep: 0, pending: 0, auto: 0, toNext: 0, ended, untracked };
+  const noDebt = { parts: [], owed: 0, manual: 0, auto: 0, left: 0, paidOff: false };
+  if (untracked) { pool.before = pool.end = 0; return { env, pool, debt: noDebt, next: { pool: 0, debt: [] } }; }
+
+  // shortfall owed from earlier months (oldest first) and what you paid toward it by hand this month
+  const parts = st.debt.map(d => ({ from: d.from, amount: d.amount }));
+  const owed = r2(sum(parts.map(d => d.amount)));
+  const paidIn = r.movedIn[SHORT] || 0;
+  const manual = r2(Math.min(owed, paidIn));
+  const apply = amt => { let left = amt; parts.forEach(d => { const x = Math.min(d.amount, left); d.amount = r2(d.amount - x); left = r2(left - x); }); };
+  apply(manual);
+  const back = Math.min(r2(paidIn - manual), toShort);   // moved in more than was owed: goes back to extra cash
+  pool.toShort = r2(toShort - back);
+
+  pool.before = r2(st.pool + r.income - budgets + r.freeWithdraw + pool.movedIn - pool.movedOut + back);
   if (autoCoverOn(ym)) {
     let free = Math.max(0, pool.before);
     names.forEach(n => {
@@ -713,11 +756,21 @@ function calcMonth(ym, carry, poolStart, untracked) {
       }
     });
   }
-  pool.end = r2(pool.before - pool.cover);
-  const carryOut = {};
-  if (rolloverOn(ym)) names.forEach(n => { if (env[n].remaining) carryOut[n] = env[n].remaining; });
-  else { pool.sweep = r2(sum(names.map(n => env[n].remaining))); pool.end = r2(pool.end + pool.sweep); }
-  return { env, pool, carryOut };
+  // what the month hands on: unspent budget money returns to extra cash, overspending it could not cover comes out of it
+  const sweep = r2(sum(names.map(n => env[n].remaining)));
+  const close0 = r2(pool.before - pool.cover + sweep);
+  let auto = 0;
+  if (ended && close0 > 0) { const still = r2(sum(parts.map(d => d.amount))); if (still > 0) { auto = r2(Math.min(still, close0)); apply(auto); } }
+  const close = r2(close0 - auto);
+  const newShort = close < 0 ? r2(-close) : 0;
+  const nextDebt = parts.filter(d => d.amount > 0);
+  if (newShort > 0) nextDebt.push({ from: ym, amount: newShort });
+  const left = r2(sum(parts.map(d => d.amount)));
+  pool.auto = auto;
+  if (ended) { pool.sweep = sweep; pool.toNext = newShort; pool.end = Math.max(0, close); }
+  else { pool.pending = sweep; pool.end = r2(pool.before - pool.cover); }   // still in progress: unspent budgets stay with their budgets
+  const debt = { parts: st.debt.map(d => ({ from: d.from, amount: d.amount })), owed, manual, auto, left: ended ? left : r2(owed - manual), paidOff: owed > 0 && left === 0 && ended || (owed > 0 && r2(owed - manual) === 0) };
+  return { env, pool, debt, next: { pool: Math.max(0, close), debt: nextDebt } };
 }
 function groupOf(name) { const c = catMap()[name]; return c ? c.group : 'Flexible'; }
 
@@ -732,7 +785,7 @@ function modelTargets(ym) {
 function rawMonth(ym) {
   const key = 'raw' + ym; if (MEMO[key]) return MEMO[key];
   const tx = DATA.transactions.filter(t => t.date.slice(0, 7) === ym);
-  const spent = {}, saved = {}, withdrawn = {}, covered = {}, movedIn = {}, movedOut = {};
+  const spent = {}, saved = {}, withdrawn = {}, covered = {}, movedIn = {}, movedOut = {}, shortFrom = {};
   let income = 0, freeWithdraw = 0;
   const add = (o, k, v) => { o[k] = r2((o[k] || 0) + v); };
   tx.forEach(t => {
@@ -742,9 +795,9 @@ function rawMonth(ym) {
     else if (t.type === 'Withdraw') {
       add(withdrawn, t.category, t.amount);
       if (t.covers) add(covered, t.covers, t.amount); else freeWithdraw += t.amount;
-    } else if (t.type === 'Move') { add(movedOut, t.category, t.amount); add(movedIn, t.covers, t.amount); }
+    } else if (t.type === 'Move') { add(movedOut, t.category, t.amount); add(movedIn, t.covers, t.amount); if (t.covers === SHORT) add(shortFrom, t.category, t.amount); }
   });
-  return MEMO[key] = { tx, spent, saved, withdrawn, covered, movedIn, movedOut, income: r2(income), freeWithdraw: r2(freeWithdraw),
+  return MEMO[key] = { tx, spent, saved, withdrawn, covered, movedIn, movedOut, shortFrom, income: r2(income), freeWithdraw: r2(freeWithdraw),
     totSaved: r2(sum(Object.values(saved))) };
 }
 function stats(ym) {
@@ -758,7 +811,7 @@ function stats(ym) {
   const base = income > 0 ? income : expected;
   const start = carryStart();
   const L = ledger(ym);
-  return { ym, tx, untracked: !!(start && ym < start), start, spent, saved, withdrawn, covered, income, env: L.env, pool: L.pool, core, flex, totalSpent: core + flex,
+  return { ym, tx, untracked: !!(start && ym < start), start, spent, saved, withdrawn, covered, income, env: L.env, pool: L.pool, debt: L.debt, next: L.next, core, flex, totalSpent: core + flex,
     expected, totSaved, totWithdrawn, netSaved, left: income - core - flex - netSaved, base,
     baseIsExpected: !(income > 0) && base > 0 };
 }
@@ -789,17 +842,19 @@ function alerts(st) {
   const warnAt = (+DATA.settings.WarnAt || 80) / 100;
   Object.keys(st.env).forEach(n => {
     const e = st.env[n], s = e.spent, a = e.available, x = e.autoCover;
+    if (e.sav) { if (e.remaining < 0 || x > 0) out.push(['info', 'Savings', `<b>${esc(n)}</b>: saved ${money(s)}, more than the ${money(e.budget)} budget`]); return; }
     const unbudgeted = !e.budget && !e.carry && !e.covered && !e.movedIn && !e.movedOut;
     if (e.remaining < 0) {
       if (s === 0) out.push(['warn', 'Carried', `<b>${esc(n)}</b> starts the month ${money(-e.remaining)} short from earlier overspending`, 'carried:' + n]);
-      else if (unbudgeted && !x) out.push(['crit', 'No budget', `${money(s)} spent on <b>${esc(n)}</b>, which has no budget, and there's no extra cash to cover it`, 'over:' + n]);
-      else out.push(['crit', 'Over budget', `<b>${esc(n)}</b>: spent ${money(s)} of ${money(a)} available — ${money(-e.remaining)} over` + (x ? ` (after using ${money(x)} of extra cash)` : ''), 'over:' + n]);
-    } else if (x > 0) out.push(['warn', 'Covered', `<b>${esc(n)}</b> went ${money(x)} over${unbudgeted ? ' (no budget set)' : ''} — covered from extra cash`, 'cover:' + n]);
+      else if (unbudgeted && !x) out.push(['crit', 'No budget', `${money(s)} spent on <b>${esc(n)}</b>, which has no budget, and there's no money outside your budgets to cover it`, 'over:' + n]);
+      else out.push(['crit', 'Over budget', `<b>${esc(n)}</b>: spent ${money(s)} of ${money(a)} available — ${money(-e.remaining)} over` + (x ? ` (after using ${money(x)} of money not in any budget)` : ''), 'over:' + n]);
+    } else if (x > 0) out.push(['warn', 'Covered', `<b>${esc(n)}</b> went ${money(x)} over${unbudgeted ? ' (no budget set)' : ''} — covered from money not in any budget`, 'cover:' + n]);
     else if (a > 0 && s < a && s >= a * warnAt) out.push(['warn', 'Close', `<b>${esc(n)}</b> is at ${pct(s / a * 100)} of available — ${money(a - s)} left`, 'close:' + n]);
   });
+  if (st.debt && st.debt.left > 0) out.push(['crit', 'Shortfall', `${money(st.debt.left)} is still owed from earlier months (${st.debt.parts.map(x => money(x.amount) + ' from ' + ymLabel(x.from)).join(' + ')})`, 'shortfall']);
   if (st.pool && st.pool.end < 0) {
     const past = st.ym < ymNow();
-    out.push([past ? 'warn' : 'info', 'Extra cash', `Extra cash is ${money(st.pool.end)}: your budgets add up to ${money(-st.pool.end)} more than the income you've logged` + (past ? '' : '. Log your income, or lower some budgets.'), past ? 'pool' : undefined]);
+    out.push([past ? 'warn' : 'info', 'Not in any budget', `Money not in any budget is ${money(st.pool.end)}: your budgets add up to ${money(-st.pool.end)} more than the income you've logged this month` + (past ? '' : '. Log your income, or lower some budgets.'), past ? 'pool' : undefined]);
   }
   if (st.income > 0 && st.totalSpent > st.income) out.push(['crit', 'Overspent', `You spent ${money(st.totalSpent)} but earned ${money(st.income)} this month`, 'overall']);
   if (st.base > 0 && st.tx.length) {
@@ -833,6 +888,27 @@ function draw(id, cfg) {
 function moneyAxis() { return { grid: { color: css('--grid') }, border: { display: false }, ticks: { callback: v => Number(v).toLocaleString(undefined, { notation: 'compact' }) } }; }
 
 // ---------- render ----------
+let lastSummary = '';
+const neg = n => n ? -n : 0;
+/** One row per month for the spreadsheet's Summary tab. Owed amounts are negative. */
+function summaryRows() {
+  const start = carryStart(); if (!start) return [];
+  const rows = [], end = ymNow(); let m = start;
+  for (let g = 0; m <= end && g < 600; g++, m = shiftYm(m, 1)) {
+    const s = stats(m), closed = m < end;
+    rows.push([m, closed ? 'Closed' : 'Open', s.income, s.totalSpent, s.netSaved, s.pool.end, neg(s.debt.owed), s.debt.manual, s.debt.auto,
+      closed ? neg(r2(sum(s.next.debt.map(d => d.amount)))) : '']);
+  }
+  return rows;
+}
+function syncSummary() {
+  try {
+    const rows = summaryRows(), j = JSON.stringify(rows);
+    if (!rows.length || j === lastSummary) return;
+    lastSummary = j;
+    api('writeSummary', rows).catch(() => { lastSummary = ''; });
+  } catch (e) { /* the sheet summary is a bonus, never block the page */ }
+}
 function render() {
   $('monthLabel').textContent = ymLabel(month);
   ['dash', 'add', 'hist', 'trend', 'setup', 'help'].forEach(v => $('v-' + v).hidden = v !== view);
@@ -845,6 +921,7 @@ function render() {
   if (view === 'trend') renderTrend();
   if (view === 'setup') renderSetup();
   if (view === 'help') renderHelp();
+  clearTimeout(render._s); render._s = setTimeout(syncSummary, 800);
 }
 
 function renderDash() {
@@ -868,23 +945,27 @@ function renderDash() {
     if (!st.tx.length) return;
   }
   const envs = Object.values(st.env);
-  const avail = r2(sum(envs.map(e => e.available))), toSpend = r2(sum(envs.map(e => e.remaining)));
+  const spendEnv = envs.filter(e => !e.sav), savEnv = envs.filter(e => e.sav);
+  const avail = r2(sum(spendEnv.map(e => e.available))), toSpend = r2(sum(spendEnv.map(e => e.remaining)));
+  const savPlan = r2(sum(savEnv.map(e => e.available))), savDone = r2(sum(savEnv.map(e => e.spent)));
   const used = avail > 0 ? Math.min(100, st.totalSpent / avail * 100) : (st.totalSpent > 0 ? 100 : 0);
   let daysTxt = '', perDay = '';
   if (month === ymNow()) {
     const d = new Date(), last = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate(); const left = last - d.getDate() + 1;
     daysTxt = ` · ${left} day${left === 1 ? '' : 's'} left`;
-    if (toSpend > 0) perDay = `<div class="perday"><span>About</span><b>${money(Math.floor(toSpend / left))}</b><span>a day for the next ${left} day${left === 1 ? '' : 's'}</span></div>`;
+    if (toSpend > 0 && st.pool.end >= 0) perDay = `<div class="perday"><span>About</span><b>${money(Math.floor(toSpend / left))}</b><span>a day for the next ${left} day${left === 1 ? '' : 's'}</span></div>`;
   }
   $('hero').innerHTML = `<div class="k">${toSpend < 0 ? 'Over budget' : 'Left to spend'} · ${ymLabel(month)}</div>
     <div class="big ${toSpend < 0 ? 'neg' : ''}">${money(Math.abs(toSpend))}</div>
     <div class="meter ${toSpend < 0 ? 'over' : ''}"><div style="width:${used}%"></div></div>
     <div class="d">${money(st.totalSpent)} spent of ${money(avail)} available${daysTxt}</div>
     ${perDay}
+    ${savPlan || savDone ? `<div class="d" style="margin-top:8px">Savings budget: ${money(savDone)} saved of ${money(savPlan)}${savPlan > savDone ? ` · ${money(r2(savPlan - savDone))} still to save` : ''}</div>` : ''}
+    ${!st.pool.ended && st.pool.end < 0 && toSpend > 0 ? `<p class="hint"><span class="warnline">Not funded yet.</span> These budgets count on income you haven't logged: ${money(-st.pool.end)} of them has no money behind it. Cash you've logged and not spent: ${money(r2(st.pool.start + st.income - st.totSaved + st.totWithdrawn - st.totalSpent))}. Log this month's income to fund them.</p>` : ''}
     <div class="stats">
       <div class="stat"><div class="sk">Income</div><div class="sv">${money(st.income)}</div>${st.expected ? `<div class="sx">of ${money(st.expected)} expected</div>` : ''}</div>
       <div class="stat"><div class="sk">Net saved</div><div class="sv">${money(st.netSaved)}</div></div>
-      <div class="stat"><div class="sk">Extra cash</div><div class="sv ${st.pool.end < 0 ? 'neg' : ''}">${money(st.pool.end)}</div></div>
+      <div class="stat"><div class="sk">Money not in any budget</div><div class="sv ${st.pool.end < 0 ? 'neg' : ''}">${money(st.pool.end)}</div></div>
     </div>`;
 
   const al = alerts(st);
@@ -901,14 +982,25 @@ function renderDash() {
   // rule chart
   $('modelTitle').textContent = 'Rule check · ' + `${t.needs}/${t.wants}/${t.savings}`;
   $('modelSub').textContent = st.base ? `Percent of ${st.baseIsExpected ? 'expected' : 'actual'} income (${money(st.base)})` : 'Log income or set expected income to compare';
-  const act = st.base ? [st.core, st.flex, st.netSaved].map(v => Math.round(v / st.base * 1000) / 10) : [0, 0, 0];
-  draw('cModel', { type: 'bar',
+  const actMoney = [st.core, st.flex, st.netSaved];
+  const tgtPct = [t.needs, t.wants, t.savings];
+  const tgtMoney = tgtPct.map(p => st.base ? r2(st.base * p / 100) : 0);
+  const act = st.base ? actMoney.map(v => Math.round(v / st.base * 1000) / 10) : [0, 0, 0];
+  const barLabels = { id: 'barLabels', afterDatasetsDraw(ch) {
+    const c = ch.ctx; c.save(); c.textAlign = 'center'; c.font = '600 11px "IBM Plex Sans", system-ui, sans-serif';
+    ch.data.datasets.forEach((ds, di) => ch.getDatasetMeta(di).data.forEach((bar, i) => {
+      if (di === 1 || ds.data[i]) { c.fillStyle = di === 1 ? css('--ink') : css('--muted'); c.fillText(ds.data[i] + '%', bar.x, bar.y - 6); }
+    })); c.restore(); } };
+  draw('cModel', { type: 'bar', plugins: [barLabels],
     data: { labels: ['Needs', 'Wants', 'Savings'],
       datasets: [
-        { label: 'Target', data: [t.needs, t.wants, t.savings], backgroundColor: css('--axis'), borderRadius: 4, maxBarThickness: 28, borderColor: css('--surface'), borderWidth: { left: 1, right: 1 } },
+        { label: 'Target', data: tgtPct, backgroundColor: css('--axis'), borderRadius: 4, maxBarThickness: 28, borderColor: css('--surface'), borderWidth: { left: 1, right: 1 } },
         { label: 'Actual', data: act, backgroundColor: css('--s1'), borderRadius: 4, maxBarThickness: 28, borderColor: css('--surface'), borderWidth: { left: 1, right: 1 } }] },
-    options: { scales: { x: { grid: { display: false } }, y: { ...moneyAxis(), ticks: { callback: v => v + '%' } } },
-      plugins: { tooltip: { callbacks: { label: c => ` ${c.dataset.label}: ${c.parsed.y}%` } } } } });
+    options: { layout: { padding: { top: 18 } }, interaction: { mode: 'index', intersect: false }, scales: { x: { grid: { display: false } }, y: { ...moneyAxis(), ticks: { callback: v => v + '%' } } },
+      plugins: { tooltip: { callbacks: {
+        label: c => c.datasetIndex === 0 ? ` Expected: ${c.parsed.y}% · ${money(tgtMoney[c.dataIndex])}` : ` Actual: ${c.parsed.y}% · ${money(actMoney[c.dataIndex])}`,
+        footer: items => { if (!st.base || !items.length) return ''; const i = items[0].dataIndex, gap = r2(tgtMoney[i] - actMoney[i]);
+          return gap > 0 ? (i === 2 ? `${money(gap)} still to save` : `${money(gap)} left before the limit`) : gap < 0 ? (i === 2 ? `${money(-gap)} more than planned` : `${money(-gap)} over the limit`) : 'Exactly on target'; } } } } } });
 
   // donut by group
   const parts = [['Core', st.core, '--s1'], ['Flexible', st.flex, '--s2'], ['Savings', Math.max(0, st.netSaved), '--s3']];
@@ -922,17 +1014,17 @@ function renderDash() {
     options: { cutout: '64%', plugins: { tooltip: { enabled: !!total, callbacks: { label: c => ` ${c.label}: ${money(c.parsed)} (${pct(c.parsed / total * 100)})` } } } } });
 
   // category bars (HTML)
-  const groups = ['Core', 'Flexible'];
+  const groups = ['Core', 'Flexible', 'Savings'];
   let html = '', hiddenCount = 0;
   groups.forEach(g => {
     const live = c => { const e = st.env[c.name]; return e && (e.budget || e.spent || e.carry || e.available || e.remaining || e.movedIn || e.movedOut); };
-    const allCats = DATA.categories.filter(c => c.group === g && (c.active || live(c)));
+    const allCats = DATA.categories.filter(c => c.group === g && (isEnabled(c.name, month) || live(c)));
     const cats = showUnused ? allCats : allCats.filter(live);
     hiddenCount += allCats.length - cats.length;
     Object.keys(st.spent).forEach(n => { if (!catMap()[n] && g === 'Flexible') cats.push({ name: n, budget: 0, group: 'Flexible' }); });
     if (!cats.length) return;
     const gs = sum(cats.map(c => (st.env[c.name] || {}).spent || 0)), ga = sum(cats.map(c => (st.env[c.name] || {}).available || 0));
-    html += `<div class="grouphead"><span>${g === 'Core' ? 'Core · needs' : 'Flexible · wants'}</span><span class="gamt">${money(gs)} of ${money(ga)}</span></div>`;
+    html += `<div class="grouphead"><span>${g === 'Core' ? 'Core · needs' : g === 'Flexible' ? 'Flexible · wants' : 'Savings'}</span><span class="gamt">${money(gs)} of ${money(ga)}</span></div>`;
     cats.forEach(c => {
       const e = st.env[c.name] || { budget: 0, carry: 0, covered: 0, movedIn: 0, movedOut: 0, autoCover: 0, available: 0, spent: 0, remaining: 0 };
       const s = e.spent, a = e.available;
@@ -940,15 +1032,16 @@ function renderDash() {
       const p = a > 0 ? s / a : (s > 0 || a < 0 ? 1 : 0);
       const over = e.remaining < 0;
       const warn = !over && a > 0 && s < a && p >= (+DATA.settings.WarnAt || 80) / 100;
-      const color = over ? 'var(--crit)' : warn ? 'var(--warn)' : (g === 'Core' ? 'var(--s1)' : 'var(--s2)');
-      const right = has ? `${money(s)} / ${money(a)} · ${e.remaining < 0 ? `<span class="over">${money(-e.remaining)} over</span>` : money(e.remaining) + ' left'}`
+      const color = g === 'Savings' ? 'var(--s3)' : over ? 'var(--crit)' : warn ? 'var(--warn)' : (g === 'Core' ? 'var(--s1)' : 'var(--s2)');
+      const right = g === 'Savings' ? (has || s ? `saved ${money(s)} / ${money(a)} · ${e.remaining > 0 ? money(e.remaining) + ' to save' : e.remaining < 0 ? money(-e.remaining) + ' extra saved' : 'done'}` : '<span style="color:var(--muted)">no budget</span>')
+        : has ? `${money(s)} / ${money(a)} · ${e.remaining < 0 ? `<span class="over">${money(-e.remaining)} over</span>` : money(e.remaining) + ' left'}`
         : (s > 0 ? `<span class="over">${money(s)} · no budget</span>` : '<span style="color:var(--muted)">no budget</span>');
       const parts = [e.removed ? `<span class="over">Budget removed for ${ymLabel(month)}</span> <button class="edit" data-restore="${esc(c.name)}">↺ Restore</button>` : `Budget ${money(e.budget)}`];
       if (e.carry) parts.push(`${e.carry > 0 ? 'carried +' : 'carried −'}${money(Math.abs(e.carry))}`);
       if (e.covered) parts.push(`from savings +${money(e.covered)}`);
       if (e.movedIn) parts.push(`moved in +${money(e.movedIn)}`);
       if (e.movedOut) parts.push(`moved out −${money(e.movedOut)}`);
-      if (e.autoCover) parts.push(`<span style="color:var(--warn-text)">extra cash covered +${money(e.autoCover)}</span>`);
+      if (e.autoCover) parts.push(`<span style="color:var(--warn-text)">covered +${money(e.autoCover)} from money not in any budget</span>`);
       html += `<div class="cat" data-cat="${esc(c.name)}"><div class="row"><span>${esc(c.name)} <button class="edit" data-edit="${esc(c.name)}" data-val="${e.removed ? effBudgetFrom(c.name, month) : e.budget}" data-removed="${e.removed ? 1 : ''}" data-rem="${e.remaining}" aria-label="Edit budget for ${esc(c.name)}"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg></button></span><span class="r">${right}</span></div>
         <div class="detail">${parts.join(' · ')}</div>
         <div class="track" title="${pct(p * 100)}"><div class="fill" style="width:${Math.min(100, p * 100)}%;background:${color}"></div></div></div>`;
@@ -956,7 +1049,7 @@ function renderDash() {
   });
   $('bvaSub').innerHTML = `Spent and available in ${ymLabel(month)}. <button class="helplink" data-help="budgets">How budgets work</button>`;
   if (hiddenCount || showUnused) html += `<button class="linkbtn" id="toggleUnused" style="margin-top:10px">${showUnused ? 'Hide budgets with nothing in them' : `Show ${hiddenCount} budget${hiddenCount > 1 ? 's' : ''} with nothing in them`}</button>`;
-  $('catBars').innerHTML = html || '<div class="empty">No budgets yet. Set them in <b>Budget</b> → Categories.</div>';
+  $('catBars').innerHTML = shortBlock(st) + (html || '<div class="empty">No budgets yet. Set them in <b>Budget</b> → Categories.</div>');
   if ($('toggleUnused')) $('toggleUnused').onclick = () => { showUnused = !showUnused; renderDash(); };
 
   const pb = pots(month);
@@ -968,28 +1061,38 @@ function renderDash() {
 
 function moveDate() { if (month === ymNow()) return todayStr(); if (month > ymNow()) return month + '-01'; const [y, m] = month.split('-').map(Number); return month + '-' + String(new Date(y, m, 0).getDate()).padStart(2, '0'); }
 function renderPool(st) {
-  const p = st.pool;
+  const p = st.pool, nx = ymLabel(shiftYm(month, 1));
   const rows = [
-    ['Carried from last month', p.start, true], ['Income', p.income, true], ['Given to budgets', -p.budgets, true],
-    ['Put into savings', -p.saved], ['From savings (not for a budget)', p.freeWithdraw], ['Leftovers moved in', p.movedIn],
-    ['Moved out to budgets', -p.movedOut], ['Covered overspending', -p.cover], ['Leftovers returned (carry-over off)', p.sweep]
+    ['Left over from last month', p.start, true], ['Income received', p.income, true], ['Set aside for budgets', -p.budgets, true],
+    ['Taken out of savings', p.freeWithdraw], ['Unspent budget money moved here', p.movedIn],
+    ['Moved from here into a budget', -(p.movedOut - p.toShort)], ['Paid toward the shortfall (by hand)', -p.toShort], ['Used to cover overspending', -p.cover],
+    ['Unspent budget money returned at month end', p.sweep], ['Used to pay the shortfall at month end', -p.auto], [`Negative moved to ${nx} as a shortfall`, p.toNext]
   ].filter(r => r[2] || r[1]);
-  const lefts = Object.keys(st.env).filter(n => st.env[n].remaining > 0);
-  const leftTotal = r2(sum(lefts.map(n => st.env[n].remaining)));
-  $('poolCard').innerHTML = `<h2>Extra cash</h2>
-    <p class="sub">Income not given to any budget. <button class="helplink" data-help="pool">How extra cash works</button></p>
+  const pend = p.pending;
+  $('poolCard').innerHTML = `<h2>Money not in any budget</h2>
+    <p class="sub">Income you've received that you haven't set aside for any budget.${p.end < 0 ? ` <b class="over">Your budgets add up to more than the income you've logged this month.</b>` : ''} <button class="helplink" data-help="pool">How this works</button></p>
     <div class="poolbig ${p.end < 0 ? 'over' : ''}">${money(p.end)}</div>
     <table class="poolrows">${rows.map(r => `<tr><td>${r[0]}</td><td class="n">${r[1] > 0 ? '+' : r[1] < 0 ? '−' : ''}${money(Math.abs(r[1]))}</td></tr>`).join('')}
-      <tr class="tot"><td>Extra cash now</td><td class="n">${money(p.end)}</td></tr></table>
-    ${rolloverOn() && leftTotal > 0 && month < ymNow() ? `<div class="row-actions"><button class="btn" id="sweepBtn">Move all leftovers here (${money(leftTotal)})</button></div>
-      ` : ''}`;
-  if ($('sweepBtn')) $('sweepBtn').onclick = async () => {
-    if (!confirm(`Move ${money(leftTotal)} of leftovers from ${lefts.length} budget${lefts.length > 1 ? 's' : ''} into extra cash?`)) return;
-    try {
-      setData(await api('addTransactions', lefts.map(n => ({ type: 'Move', amount: st.env[n].remaining, category: n, covers: POOL, date: moveDate(), note: 'Leftover moved to extra cash' }))));
-      toast(`Moved ${money(leftTotal)} to extra cash`); render();
-    } catch (err) { toast('Could not move: ' + (err.message || err)); }
-  };
+      <tr class="tot"><td>Money not in any budget now</td><td class="n">${money(p.end)}</td></tr></table>
+    ${!p.ended && pend ? `<p class="hint" style="margin-top:8px">At month end, ${pend > 0 ? `the unspent budget money (${money(pend)}) returns here` : `the overspending (${money(-pend)}) that nothing covered comes out of here`} and carries to ${nx}.</p>` : ''}`;
+}
+
+/** The automatic shortfall line: one line, oldest months first, shown at the top of the budgets. */
+function shortBlock(st) {
+  const d = st.debt; if (!d || !d.owed) return '';
+  const nx = ymLabel(shiftYm(month, 1)), ended = st.ym < ymNow();
+  const parts = d.parts.map(x => `${money(x.amount)} from ${ymLabel(x.from)}`).join(' + ');
+  const paid = d.manual + d.auto, paidOff = d.left === 0;
+  const projected = d.parts.length && d.parts.every(x => x.from >= ymNow());
+  const detail = `Owed at the start of ${ymLabel(month)} ${money(d.owed)}` + (d.manual ? ` · paid by hand ${money(d.manual)}` : '') + (d.auto ? ` · paid at month end ${money(d.auto)}` : '') + (paidOff ? '' : ` · still owed ${money(d.left)}`);
+  const form = !ended && !paidOff && !projected ? `<div class="row-actions" style="margin-top:10px;gap:8px;flex-wrap:wrap">
+      <input id="shortAmt" type="number" min="0" step="0.01" inputmode="decimal" style="max-width:150px" aria-label="Amount to pay toward the shortfall" value="${Math.max(0, Math.min(d.left, st.pool.end)) || ''}" placeholder="Amount">
+      <button class="btn primary" data-payshort data-left="${d.left}">Pay from money not in any budget</button></div>` : '';
+  return `<div class="cat" id="shortCard" style="border-left:4px solid ${paidOff ? 'var(--good)' : 'var(--crit)'};padding-left:12px;margin-bottom:14px">
+    <div class="row"><span><b>${paidOff ? 'Shortfall paid off' : projected ? 'Projected shortfall' : 'Shortfall'}</b> <button class="helplink" data-help="carry">How this works</button></span>
+      <span class="r">${paidOff ? `<span style="color:var(--good-text)">paid ${money(paid)}</span>` : `<span class="over">${money(d.left)} ${projected ? 'if nothing changes' : 'owed'}</span>`}</span></div>
+    <div class="detail">${parts}</div>${projected ? `<div class="detail">${ymLabel(d.parts[0].from)} hasn't ended. This is what would carry over if it ended today with nothing more logged. Log that month's income and it disappears.</div>` : `<div class="detail">${detail}</div>`}
+    ${ended && !paidOff ? `<div class="detail">${money(d.left)} of this moves on to ${nx}.</div>` : ''}${paidOff && !ended ? '<div class="detail">It will not show next month.</div>' : ''}${form}</div>`;
 }
 
 const HINTS = {
@@ -1009,7 +1112,7 @@ function renderAdd() {
     <button type="button" class="linkbtn" id="lsEdit">✎ Fix it</button><button type="button" class="linkbtn" id="lsUndo">↶ Undo</button>`;
   document.querySelectorAll('#typeSeg button').forEach(b => b.classList.toggle('on', b.dataset.t === txType));
   $('typeHint').textContent = HINTS[txType];
-  const active = DATA.categories.filter(c => c.active);
+  const active = DATA.categories.filter(c => isEnabled(c.name, month) || isEnabled(c.name, ymNow()));
   const opts = groups => active.filter(c => groups.includes(c.group)).map(c => `<option>${esc(c.name)}</option>`).join('');
   const sel = $('fCat'), prev = sel.value;
   if (txType === 'Expense') sel.innerHTML = `<optgroup label="Core">${opts(['Core'])}</optgroup><optgroup label="Flexible">${opts(['Flexible'])}</optgroup><option value="__new">＋ Other (new category)…</option>`;
@@ -1058,7 +1161,7 @@ function renderHist() {
   const byG = g => DATA.categories.filter(c => c.group === g).map(c => opt(c.name, c.name)).join('');
   $('hfCat').innerHTML = opt('', 'All budgets') + `<optgroup label="Groups">${opt('g:Core', 'All Core (needs)')}${opt('g:Flexible', 'All Flexible (wants)')}</optgroup>` +
     `<optgroup label="Core">${byG('Core')}</optgroup><optgroup label="Flexible">${byG('Flexible')}</optgroup>` +
-    `<optgroup label="Savings">${byG('Savings')}</optgroup><optgroup label="Income">${byG('Income')}</optgroup>` + opt(POOL, POOL);
+    `<optgroup label="Savings">${byG('Savings')}</optgroup><optgroup label="Income">${byG('Income')}</optgroup>` + opt(POOL, POOL_LABEL) + opt(SHORT, 'Shortfall');
   $('hfCat').value = HF.cat; $('hfType').value = HF.type; $('hfSort').value = HF.sort;
   if (document.activeElement !== $('hfQ')) $('hfQ').value = HF.q;
   $('hfMin').value = HF.min; $('hfMax').value = HF.max; $('hfFrom').value = HF.from; $('hfTo').value = HF.to;
@@ -1087,7 +1190,7 @@ function renderHistList() {
   const shown = list.slice(0, HF.limit);
   $('txList').innerHTML = shown.length ? shown.map(t => `<div class="tx" data-tx="${esc(t.id)}" title="${t.type === 'Move' ? 'Tap to delete this move' : 'Tap to edit'}">
       <div class="av" style="background:${avc[t.type] || avc.Expense}">${t.type === 'Move' ? '⇄' : esc((t.category || '?').trim().slice(0, 2).toUpperCase())}</div>
-      <div class="m"><div class="t">${esc(t.category)}${t.covers ? ' → ' + esc(t.covers) : ''}</div>
+      <div class="m"><div class="t">${esc(dn(t.category))}${t.covers ? ' → ' + esc(dn(t.covers)) : ''}</div>
       <div class="s">${t.date} · ${word[t.type] || esc(t.type)}${t.note ? ' · ' + esc(t.note) : ''}</div></div>
       <div class="amt ${sign[t.type] > 0 ? 'pos' : ''}">${sign[t.type] > 0 ? '+' : sign[t.type] < 0 ? '−' : ''}${money(t.amount)}</div>
       ${t.type === 'Move' ? '' : `<button class="btn icon" data-tx="${esc(t.id)}" aria-label="Edit ${esc(t.category)} ${money(t.amount)}">✎</button>`}
@@ -1133,7 +1236,7 @@ function renderTrend() {
 function renderSetup() {
   const s = DATA.settings;
   $('planTitle').textContent = `Money plan · ${ymLabel(month)} onward`;
-  const since = ['ExpectedIncome', 'Model', 'Rollover', 'AutoCover'].map(k => msetFrom(k, month)).filter(Boolean).sort().pop();
+  const since = ['ExpectedIncome', 'Model', 'AutoCover'].map(k => msetFrom(k, month)).filter(Boolean).sort().pop();
   $('planSub').textContent = `Changes here apply from ${ymLabel(month)} and every month after it. Earlier months keep their own plan.` + (since && since < month ? ` ${ymLabel(month)} is using the plan saved in ${ymLabel(since)}.` : '');
   $('sModel').value = mset('Model') || '50/30/20';
   $('customWrap').hidden = $('sModel').value !== 'Custom';
@@ -1143,7 +1246,6 @@ function renderSetup() {
   $('incomeHint').textContent = `For planning and the rule check. ${inc ? `${ymLabel(month)} has ${money(inc)} of income logged, which is used instead.` : `No income logged for ${ymLabel(month)} yet — log what you receive with + Add → Income.`}`;
   $('sCur').value = s.Currency || '';
   $('sWarn').value = s.WarnAt || 80;
-  $('sRoll').value = rolloverOn(month) ? 'Yes' : 'No';
   $('sAuto').value = autoCoverOn(month) ? 'Yes' : 'No';
   $('sStart').value = carryStart() || '';
   $('nOn').value = s.Notify === 'No' ? 'No' : 'Yes';
@@ -1154,14 +1256,21 @@ function renderSetup() {
   $('nHour').value = String(Math.round(+s.ReminderHour) || 20);
   $('nMonthly').value = s.MonthlySummary === 'No' ? 'No' : 'Yes';
   $('sTheme').value = ['Light', 'Dark', 'Auto'].includes(s.Theme) ? s.Theme : 'Light';
-  if (!catDraft) catDraft = DATA.categories.map(c => { const eb = effBudget(c.name, month); return { ...c, oldName: c.name, template: c.budget, budget: eb, orig: eb, origActive: c.active }; });
+  if (!catDraft || catDraftMonth !== month) {
+    catDraftMonth = month;
+    catDraft = DATA.categories.map(c => {
+      const on = isEnabled(c.name, month);
+      const eb = on ? effBudget(c.name, month) : effBudgetFrom(c.name, month); // a switched-off budget remembers its amount
+      return { ...c, oldName: c.name, template: c.budget, budget: eb, orig: eb, active: on, origActive: on, deleted: isDeleted(c.name, month) };
+    });
+  }
   renderPlan();
   renderCatTable();
 }
 function renderPlan() {
   const t = modelTargets(month), inc = expectedIncome(month);
   const src = catDraft || DATA.categories;
-  const b = g => sum(src.filter(c => c.group === g && c.active).map(c => +c.budget || 0));
+  const b = g => sum(src.filter(c => c.group === g && c.active && !c.deleted).map(c => +c.budget || 0));
   const rows = [['Needs (Core)', t.needs, b('Core')], ['Wants (Flexible)', t.wants, b('Flexible')], ['Savings', t.savings, b('Savings')]];
   $('planTable').innerHTML = '<tr><th>Group</th><th class="n">Rule</th><th class="n">Rule amount</th><th class="n">Your budgets</th><th class="n">Difference</th></tr>' +
     rows.map(r => { const target = inc * r[1] / 100, diff = target - r[2], bad = r[0] === 'Savings' ? diff > 0 : diff < 0;
@@ -1169,14 +1278,26 @@ function renderPlan() {
     `<tr><td><b>Total</b></td><td class="n">${t.needs + t.wants + t.savings}%</td><td class="n">${inc ? money(inc) : '—'}</td><td class="n"><b>${money(sum(rows.map(r => r[2])))}</b></td><td></td></tr>`;
 }
 function renderCatTable() {
-  const used = new Set(DATA.transactions.flatMap(t => [t.category, t.covers]));
-  $('catTable').innerHTML = `<tr><th>Name</th><th>Group</th><th class="n">Budget from ${ymLabel(month, true)}</th>` + '<th>Active</th><th></th></tr>' +
-    catDraft.map((c, i) => `<tr>
+  const on = ymLabel(month, true);
+  $('cfGroup').value = catFilter.g; $('cfStatus').value = catFilter.s;
+  const shown = [];
+  catDraft.forEach((c, i) => {
+    if (c.deleted) return;
+    if (catFilter.g && c.group !== catFilter.g) return;
+    if (catFilter.s === 'on' && !c.active) return;
+    if (catFilter.s === 'off' && c.active) return;
+    shown.push(i);
+  });
+  const all = catDraft.filter(c => !c.deleted);
+  $('cfCount').textContent = `Showing ${shown.length} of ${all.length} · ${all.filter(c => c.active).length} on, ${all.filter(c => !c.active).length} off in ${ymLabel(month)}`;
+  $('catTable').innerHTML = `<tr><th>Name</th><th>Type</th><th class="n">Budget from ${on}</th><th>On in ${on}</th><th></th></tr>` +
+    (shown.length ? shown.map(i => { const c = catDraft[i]; return `<tr${c.active ? '' : ' style="opacity:.6"'}>
       <td><input data-i="${i}" data-f="name" value="${esc(c.name)}" aria-label="Name of category ${i + 1}"></td>
-      <td><select data-i="${i}" data-f="group" aria-label="Group for ${esc(c.name || 'new category')}">${['Core', 'Flexible', 'Savings', 'Income'].map(g => `<option ${g === c.group ? 'selected' : ''}>${g}</option>`).join('')}</select></td>
+      <td><select data-i="${i}" data-f="group" aria-label="Type for ${esc(c.name || 'new category')}">${['Core', 'Flexible', 'Savings', 'Income'].map(g => `<option ${g === c.group ? 'selected' : ''}>${g}</option>`).join('')}</select></td>
       <td><input data-i="${i}" data-f="budget" type="number" min="0" step="0.01" inputmode="decimal" aria-label="Budget for ${esc(c.name || 'new category')}" value="${c.budget || ''}" ${c.group === 'Income' ? 'disabled placeholder="—"' : ''} style="text-align:right;min-width:90px"></td>
-      <td><input data-i="${i}" data-f="active" type="checkbox" ${c.active ? 'checked' : ''} style="width:20px;height:20px" aria-label="${esc(c.name || 'New category')} is active"></td>
-      <td>${used.has(c.oldName) ? '' : `<button class="btn icon danger" data-rm="${i}" aria-label="Remove ${esc(c.name || 'new category')}">✕</button>`}</td></tr>`).join('');
+      <td><input data-i="${i}" data-f="active" type="checkbox" ${c.active ? 'checked' : ''} style="width:20px;height:20px" aria-label="${esc(c.name || 'New category')} is on in ${ymLabel(month)}"></td>
+      <td>${isProtected(c) && c.oldName ? `<span title="Rent and Income can be switched off, but not deleted" aria-label="Cannot be deleted">🔒</span>` : `<button class="btn icon danger" data-rm="${i}" aria-label="Delete ${esc(c.name || 'new category')}">✕</button>`}</td></tr>`; }).join('')
+      : `<tr><td colspan="5" class="hint">No budgets match these filters.</td></tr>`);
 }
 
 // ---------- phone alerts ----------
@@ -1214,28 +1335,30 @@ const HELP = [
       <p>If you pick a date in another month, the form warns you before you save.</p>` },
   { id: 'add', title: 'Log money in or out', where: ['add'], show: { view: 'add', sel: '#typeSeg' },
     body: `<p>Choose what happened: ${rep('Expense')} ${rep('Income')} ${rep('To savings')} ${rep('From savings')}. Enter the amount, pick the category and select <b>Save</b>.</p>
-      <p><b>From savings</b> takes money out of a savings pot. Pick a budget under <i>Use it to cover</i> to add the money to that budget, or leave it empty to add it to extra cash.</p>` },
+      <p><b>From savings</b> takes money out of a savings pot. Pick a budget under <i>Use it to cover</i> to add the money to that budget, or leave it empty to add it to money not in any budget.</p>` },
   { id: 'fix', title: 'Fix or undo a mistake', where: ['hist', 'select the entry'], show: { view: 'hist', sel: '#txList .tx' },
     body: `<p>Right after saving, select ${rep('✎ Fix it')} or ${rep('↶ Undo')} under the Save button.</p>
       <p>Later, open ${crumb(['hist'])} and select the entry. Change anything and select <b>Save changes</b>, or <b>Delete</b>. Budgets, carry-over and alerts update straight away.</p>` },
   { id: 'budgets', title: 'Change a budget', where: ['dash', 'Budget vs actual', '✎'], show: { view: 'dash', sel: '[data-edit]' },
     body: `<p>Select ${rep('✎')} next to a budget. You can:</p><ul><li>change the amount, which applies from this month onward</li><li>rename it, which applies to every month</li>
       <li>select <b>Remove budget for this month only</b>, and restore it with ${rep('↺ Restore')}</li><li>move money in or out (see below)</li></ul>
-      <p>Each row shows <b>spent / available</b>. Available is the monthly budget, plus anything carried from last month, money moved in, savings used for it and extra cash that covered it.</p>` },
-  { id: 'carry', title: 'Leftovers and carry-over', where: ['setup', 'Money plan', 'Carry remaining money'], show: { view: 'setup', sel: '#sRoll' },
-    body: `<p><b>Yes</b>: money left in a budget stays in that budget next month, and overspending carries as a negative amount.</p>
-      <p><b>No</b>: at the end of the month, leftovers go to extra cash and overspending comes out of it.</p>` },
-  { id: 'pool', title: 'Extra cash', where: ['dash', 'Extra cash'], show: { view: 'dash', sel: '#poolCard' },
-    body: `<p>Extra cash is income you've logged that isn't given to any budget. It carries from month to month.</p>
-      <table class="helptable"><tr><td>+ Income</td><td>− Money given to budgets</td></tr><tr><td>+ Leftovers you move in</td><td>− Money put into savings</td></tr>
-      <tr><td>+ Savings withdrawals not tied to a budget</td><td>− Overspending it covers</td></tr></table>
-      <p>It shows a negative number when your budgets add up to more than the income you've logged. Log your income, or lower some budgets.</p>` },
-  { id: 'move', title: 'Move money between a budget and extra cash', where: ['dash', '✎', 'Move money'], show: { view: 'dash', sel: '[data-edit]', open: true, sel2: '.movebox' },
-    body: `<p>In the ✎ box, enter an amount and select ${rep('→ To extra cash')} to free up a leftover, or ${rep('← From extra cash')} to top up a budget.</p>
-      <p>After a month ends, the Extra cash card offers <b>Move all leftovers here</b> to do every budget at once. Moves show in History and can be deleted there.</p>` },
+      <p>Each row shows <b>spent / available</b>. Available is the monthly budget, plus anything carried from last month, money moved in, savings used for it and money not in any budget that covered it.</p>` },
+  { id: 'carry', title: 'Leftovers and the shortfall', where: ['dash', 'Shortfall'], show: { view: 'dash', sel: '#catBars' },
+    body: `<p><b>Leftovers.</b> When a month ends, money left in a budget returns to <b>money not in any budget</b> and carries to next month from there. It does not stay inside the budget.</p>
+      <p><b>Shortfall.</b> If money not in any budget ends a month negative, the next month opens with one <b>Shortfall</b> line at the top. If earlier months were not paid, they stack, oldest first, for example <i>800 from November + 500 from December</i>.</p>
+      <p><b>Paying it.</b> During the month, type an amount and select <b>Pay from money not in any budget</b>. Once a month has ended, any money still positive is used to pay it automatically. What is left moves to the next month, and it shows only once.</p>` },
+  { id: 'pool', title: 'Money not in any budget', where: ['dash', 'Money not in any budget'], show: { view: 'dash', sel: '#poolCard' },
+    body: `<p>This is income you've received that you haven't set aside for any budget. What is left at the end of the month carries to the next one.</p>
+      <table class="helptable"><tr><td>+ Income received</td><td>− Set aside for budgets</td></tr><tr><td>+ Unspent budget money moved here</td><td>− (savings budgets are included above)</td></tr>
+      <tr><td>+ Taken out of savings (not for a budget)</td><td>− Used to cover overspending</td></tr></table>
+      <p>It is not your bank balance. Switching a budget off for a month stops it being set aside, so that money stays here.</p>
+      <p>It shows a negative number when your budgets add up to more than the income you've logged this month. Log your income, or lower some budgets.</p>` },
+  { id: 'move', title: 'Move money out of or into a budget', where: ['dash', '✎', 'Move money'], show: { view: 'dash', sel: '[data-edit]', open: true, sel2: '.movebox' },
+    body: `<p>In the ✎ box, enter an amount and select ${rep('→ Out of this budget')} to free up unspent money, or ${rep('← Top up this budget')} to add money from the money not in any budget.</p>
+      <p>After a month ends, the Money not in any budget card offers <b>Move all leftovers here</b> to do every budget at once. Moves show in History and can be deleted there.</p>` },
   { id: 'over', title: 'When you spend more than a budget', where: ['setup', 'Money plan', 'When a budget goes over'], show: { view: 'setup', sel: '#sAuto' },
-    body: `<p>With <b>Cover it from extra cash</b>, the overspend is paid from extra cash and the alert says <b>Covered</b>. If extra cash runs out, the rest stays negative and the alert says <b>Over budget</b>.</p>
-      <p>With <b>Leave it negative</b>, nothing is covered automatically. Use <b>← From extra cash</b> in the ✎ box when you decide to.</p>` },
+    body: `<p>With <b>Cover it from money not in any budget</b>, the overspend is paid from there and the alert says <b>Covered</b>. If that money runs out, the rest stays negative and the alert says <b>Over budget</b>.</p>
+      <p>With <b>Leave it negative</b>, nothing is covered automatically. Use <b>← Top up this budget</b> in the ✎ box when you decide to.</p>` },
   { id: 'savings', title: 'Savings pots', where: ['dash', 'Savings pots'], show: { view: 'dash', sel: '#pots' },
     body: `<p>Log deposits with ${crumb(['add'])} → <b>To savings</b>. Withdrawals use <b>From savings</b>. A pot can't go below zero, so a withdrawal, edit or delete that would do that is refused.</p>` },
   { id: 'rule', title: 'Budget rule (50/30/20 and others)', where: ['setup', 'Money plan', 'Budget rule'], show: { view: 'setup', sel: '#sModel' },
@@ -1249,7 +1372,7 @@ const HELP = [
     body: `<p>Alerts come by email, or as push notifications through the free <b>ntfy</b> app. Each alert is sent once, when it first happens.</p>
       <ol><li>Enter your email, or install ntfy and subscribe to a topic name.</li><li>Type the same topic in <b>ntfy topic</b>.</li><li>Select <b>Save alerts</b>, then <b>Send a test alert</b>.</li></ol>` },
   { id: 'startmonth', title: 'Tracking start month', where: ['setup', 'App settings', 'Tracking starts from'], show: { view: 'setup', sel: '#sStart' },
-    body: `<p>Budgets, carry-over and extra cash count from this month. Earlier months show as <b>Not tracked</b>, so an old or mistyped date can't inflate your balances.</p>` },
+    body: `<p>Budgets, carry-over and money not in any budget count from this month. Earlier months show as <b>Not tracked</b>, so an old or mistyped date can't inflate your balances.</p>` },
 ];
 function renderHelp() {
   $('helpToc').innerHTML = HELP.map(h => `<li><a href="#help-${h.id}" data-jump="${h.id}">${h.title}</a></li>`).join('');
@@ -1283,8 +1406,8 @@ $('helpBtn').onclick = () => { if (editId) endEdit(); openHelp(); };
 
 // ---------- events ----------
 $('nav').onclick = e => { const bt = e.target.closest('button'); const v = bt && bt.dataset.v; if (v) { if (editId) endEdit(); view = v; if (v === 'setup') catDraft = null; render(); } };
-$('prev').onclick = () => { month = shiftYm(month, -1); $('fDate').value = ''; render(); };
-$('next').onclick = () => { month = shiftYm(month, 1); $('fDate').value = ''; render(); };
+$('prev').onclick = () => { month = shiftYm(month, -1); $('fDate').value = ''; catDraft = null; render(); };
+$('next').onclick = () => { month = shiftYm(month, 1); $('fDate').value = ''; catDraft = null; render(); };
 $('fDate').oninput = dateHint;
 $('fCat').onchange = () => { $('newCatWrap').hidden = !(txType === 'Expense' && $('fCat').value === '__new'); if (!$('newCatWrap').hidden) $('fNewName').focus(); };
 $('typeSeg').onclick = e => { const bt = e.target.closest('button'); const t = bt && bt.dataset.t; if (t) { txType = t; renderAdd(); } };
@@ -1363,7 +1486,7 @@ $('txList').onclick = async e => {
     const row = e.target.closest('[data-tx]'); if (!row) return;
     const t = DATA.transactions.find(x => x.id === row.dataset.tx);
     if (t && t.type === 'Move') {
-      if (!confirm(`Delete this move of ${money(t.amount)} (${t.category} → ${t.covers})? The money goes back where it came from.`)) return;
+      if (!confirm(`Delete this move of ${money(t.amount)} (${dn(t.category)} → ${dn(t.covers)})? The money goes back where it came from.`)) return;
       try { setData(await api('deleteTransaction', t.id)); toast('Move deleted'); render(); } catch (err) { toast('Could not delete: ' + (err.message || err)); }
       return;
     }
@@ -1374,6 +1497,17 @@ $('txList').onclick = async e => {
 };
 
 $('catBars').onclick = async e => {
+  const pay = e.target.closest('[data-payshort]');
+  if (pay) {
+    const left = +pay.dataset.left || 0, v = Math.round((+$('shortAmt').value || 0) * 100) / 100;
+    if (!(v > 0)) { toast('Type how much to pay'); return; }
+    if (v > left) { toast(`Only ${money(left)} is owed`); return; }
+    const poolNow = stats(month).pool.end;
+    if (v > poolNow && !confirm(`Money not in any budget is only ${money(poolNow)}. Paying ${money(v)} will make it negative. Continue?`)) return;
+    try { setData(await api('addTransaction', { type: 'Move', amount: v, category: POOL, covers: SHORT, date: moveDate(), note: 'Paid toward the shortfall' })); toast(`Paid ${money(v)} toward the shortfall`); render(); }
+    catch (err) { toast('Could not pay: ' + (err.message || err)); }
+    return;
+  }
   const hit = e.target.closest('[data-edit], [data-restore]');
   if (!hit) return;
   const r = hit.dataset.restore;
@@ -1395,8 +1529,8 @@ $('catBars').onclick = async e => {
     <p class="hint">Name change → renames it in every month. Budget change → applies from ${ymLabel(month)} onward; earlier months keep theirs.</p>
     <div class="movebox"><span>Move money · ${ymLabel(month, true)}</span>
       <input type="number" min="0.01" step="0.01" inputmode="decimal" aria-label="Amount to move" value="${moveDefault}">
-      <button class="btn" data-mv="out">→ To extra cash</button><button class="btn" data-mv="in">← From extra cash</button>
-      <p class="hint">${rem > 0 ? `${money(rem)} is left in this budget. Leave it here, or move it to extra cash.` : rem < 0 ? `This budget is ${money(-rem)} short. Extra cash has ${money(Math.max(0, poolNow))}.` : 'Moves money between this budget and extra cash.'}</p></div>`;
+      <button class="btn" data-mv="out">→ Out of this budget</button><button class="btn" data-mv="in">← Top up this budget</button>
+      <p class="hint">${rem > 0 ? `${money(rem)} is left in this budget. Leave it here, or move it out to money not in any budget.` : rem < 0 ? `This budget is ${money(-rem)} short. Money not in any budget: ${money(Math.max(0, poolNow))}.` : 'Moves money between this budget and the money not in any budget.'}</p></div>`;
   row.appendChild(box);
   const [nameIn, amtIn] = box.querySelectorAll('input');
   amtIn.focus(); amtIn.select();
@@ -1407,11 +1541,11 @@ $('catBars').onclick = async e => {
     const v = +mvIn.value; if (!(v > 0)) { toast('Enter an amount to move'); return; }
     const out = b.dataset.mv === 'out';
     if (out && v > rem && !confirm(`Only ${money(Math.max(0, rem))} is left in ${n}. Moving ${money(v)} will make it negative. Continue?`)) return;
-    if (!out && v > poolNow && !confirm(`Extra cash only has ${money(poolNow)}. Moving ${money(v)} will make it negative. Continue?`)) return;
+    if (!out && v > poolNow && !confirm(`Money not in any budget is only ${money(poolNow)}. Moving ${money(v)} will make it negative. Continue?`)) return;
     try {
       setData(await api('addTransaction', { type: 'Move', amount: v, category: out ? n : POOL, covers: out ? POOL : n, date: moveDate(),
-        note: out ? 'Leftover moved to extra cash' : 'Covered from extra cash' }));
-      toast(out ? `Moved ${money(v)} from ${n} to extra cash` : `Moved ${money(v)} from extra cash to ${n}`); render();
+        note: out ? 'Unspent budget money moved out of its budget' : 'Covered from money not in any budget' }));
+      toast(out ? `Moved ${money(v)} out of ${n}` : `Moved ${money(v)} into ${n}`); render();
     } catch (err) { toast('Could not move: ' + (err.message || err)); }
   });
   cancel.onclick = () => box.remove();
@@ -1449,7 +1583,7 @@ $('testAlert').onclick = async () => {
 
 $('sModel').onchange = () => { $('customWrap').hidden = $('sModel').value !== 'Custom'; };
 $('savePlan').onclick = async () => {
-  const want = { Model: $('sModel').value, ExpectedIncome: String(+$('sIncome').value || 0), Rollover: $('sRoll').value, AutoCover: $('sAuto').value };
+  const want = { Model: $('sModel').value, ExpectedIncome: String(+$('sIncome').value || 0), AutoCover: $('sAuto').value };
   if (want.Model === 'Custom') Object.assign(want, { CustomNeeds: String(+$('sN').value || 0), CustomWants: String(+$('sW').value || 0), CustomSavings: String(+$('sS').value || 0) });
   if (want.Model === 'Custom' && +want.CustomNeeds + +want.CustomWants + +want.CustomSavings !== 100) { toast('Custom percentages must add up to 100'); return; }
   const changed = {}; Object.keys(want).forEach(k => { if (String(mset(k, month) ?? '') !== want[k]) changed[k] = want[k]; });
@@ -1466,17 +1600,33 @@ $('saveSettings').onclick = async () => {
 $('catTable').oninput = e => {
   const i = e.target.dataset.i, f = e.target.dataset.f; if (i == null) return;
   catDraft[i][f] = f === 'active' ? e.target.checked : f === 'budget' ? +e.target.value || 0 : e.target.value;
-  if (f === 'group') renderCatTable();
+  if (f === 'group' || f === 'active') renderCatTable();
   renderPlan();
 };
-$('catTable').onclick = e => { const b = e.target.closest('[data-rm]'); const i = b && b.dataset.rm; if (i != null) { catDraft.splice(+i, 1); renderCatTable(); renderPlan(); } };
-$('addCat').onclick = () => { catDraft.push({ name: '', group: 'Flexible', budget: 0, active: true, oldName: '' }); renderCatTable();
+$('cfGroup').onchange = e => { catFilter.g = e.target.value; renderCatTable(); };
+$('cfStatus').onchange = e => { catFilter.s = e.target.value; renderCatTable(); };
+$('catTable').onclick = async e => {
+  const b = e.target.closest('[data-rm]'); const i = b && b.dataset.rm; if (i == null) return;
+  const c = catDraft[+i];
+  if (!c.oldName) { catDraft.splice(+i, 1); renderCatTable(); renderPlan(); return; } // new row, not saved yet
+  if (isProtected(c)) { toast('Rent and Income can be switched off, but not deleted'); return; }
+  const used = DATA.transactions.some(t => t.category === c.oldName || t.covers === c.oldName);
+  const msg = used
+    ? `Delete "${c.oldName}" from ${ymLabel(month)} onward?\n\nIt has past transactions, so earlier months and History stay exactly as they are. It just disappears from ${ymLabel(month)} on. Unsaved edits in this table are dropped.`
+    : `Delete "${c.oldName}"?\n\nIt has no transactions, so it is removed completely. Unsaved edits in this table are dropped.`;
+  if (!confirm(msg)) return;
+  try { setData(await api('deleteCategory', month, c.oldName)); catDraft = null; toast('Deleted ' + c.oldName); render(); } catch (err) { toast(err.message || String(err)); }
+};
+$('addCat').onclick = () => { catFilter = { g: '', s: '' }; catDraft.push({ name: '', group: 'Flexible', budget: 0, active: true, deleted: false, oldName: '' }); renderCatTable();
   const ins = $('catTable').querySelectorAll('input[data-f="name"]'); ins[ins.length - 1].focus(); };
 $('saveCats').onclick = async () => {
-  const list = catDraft.map(c => ({ name: c.name, oldName: c.oldName, group: c.group, active: c.active, budget: c.oldName ? c.template : 0 }));
-  const changes = catDraft.filter(c => c.group !== 'Income' && (!c.oldName || +c.budget !== +c.orig || (c.origActive && !c.active)))
-    .map(c => ({ category: c.name.trim(), amount: c.active ? (+c.budget || 0) : 0 }));
-  try { setData(await api('saveCategories', list, month, changes)); catDraft = null; toast('Categories saved'); render(); } catch (err) { toast(err.message || String(err)); }
+  const list = catDraft.map(c => ({ name: c.name, oldName: c.oldName, group: c.group, active: true, budget: c.oldName ? c.template : 0 }));
+  const live = catDraft.filter(c => !c.deleted);
+  const changes = live.filter(c => c.group !== 'Income' && (!c.oldName || +c.budget !== +c.orig))
+    .map(c => ({ category: c.name.trim(), amount: +c.budget || 0 }));
+  const statuses = live.filter(c => c.oldName ? c.active !== c.origActive : !c.active)
+    .map(c => ({ category: c.name.trim(), status: c.active ? 'Yes' : 'No' }));
+  try { setData(await api('saveCategories', list, month, changes, statuses)); catDraft = null; toast('Categories saved'); render(); } catch (err) { toast(err.message || String(err)); }
 };
 
 window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { applyTheme(storeGet('budgetTheme') || 'Light'); if (DATA) render(); });
