@@ -45,6 +45,7 @@ const DEFAULT_SETTINGS = {
   Notify: 'Yes',
   NotifyEmail: '',       // set by setup to the account that runs it
   NtfyTopic: '',         // optional: ntfy.sh topic for push notifications
+  AppUrl: 'https://script.google.com/macros/s/AKfycbysMXArcT95sCd5qRAW8JBYTPiUFMMBnBZwpmFXLjxdt_kaoXc--amQ_nRN0UcMesmeKg/exec', // link put in every alert; refreshed automatically whenever the web app is opened
   DailyReminder: 'No',
   ReminderHour: 20,
   MonthlySummary: 'Yes'
@@ -71,9 +72,29 @@ const DEFAULT_CATEGORIES = [
 ];
 
 function doGet() {
+  rememberUrl_();
   return HtmlService.createHtmlOutputFromFile('Index')
     .setTitle('Budget Control')
     .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+/** Saves the live /exec link whenever the page is opened, so emails always carry the current one. */
+function rememberUrl_() {
+  try {
+    const u = ScriptApp.getService().getUrl() || '';
+    if (/\/exec$/.test(u) && u !== String(settings_().AppUrl || '')) {
+      const sh = sheet_(TAB.settings), r = rows_(TAB.settings);
+      const i = r.findIndex(x => x[0] === 'AppUrl');
+      if (i >= 0) sh.getRange(i + 2, 2).setValue(u); else sh.appendRow(['AppUrl', u]);
+    }
+  } catch (e) { /* never block the page */ }
+}
+
+/** Link for emails: the saved one, else the live one. */
+function appUrl_() {
+  let u = String(settings_().AppUrl || '').trim();
+  if (!u) { try { u = ScriptApp.getService().getUrl() || ''; } catch (e) {} }
+  return u;
 }
 
 /** Run once from the editor (or automatically on first load). Safe to re-run. */
@@ -545,8 +566,7 @@ function notify(subject, body) {
   if (s.Notify === 'No') return 'Alerts are switched off';
   subject = String(subject || 'Budget').slice(0, 120);
   body = String(body || '').slice(0, 3000);
-  let url = '';
-  try { url = ScriptApp.getService().getUrl() || ''; } catch (e) {}
+  const url = appUrl_();
   const sent = [];
   if (s.NotifyEmail) {
     MailApp.sendEmail(String(s.NotifyEmail), subject, body + (url ? '\n\nOpen your budget: ' + url : ''));
